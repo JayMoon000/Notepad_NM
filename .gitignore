@@ -1,0 +1,53 @@
+# ==========================================
+# 1. Tauri & Rust Build Artifacts (필수)
+# ==========================================
+src-tauri/target/
+src-tauri/Cargo.lock.backup
+
+# ==========================================
+# 2. Executables & Installers (바이너리 파일)
+# ==========================================
+*.exe
+*.msi
+*.dmg
+*.app
+*.deb
+*.rpm
+
+# ==========================================
+# 3. Node.js & Vite Bundler
+# ==========================================
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# ==========================================
+# 4. Logs
+# ==========================================
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# ==========================================
+# 5. OS & IDE System Files
+# ==========================================
+.DS_Store
+Thumbs.db
+ehthumbs.db
+desktop.ini
+
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+*.bak
+*~

@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Notepad--</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body class="dark-theme">
+    <div id="app">
+      <!-- 1. 최상단 클래식 메뉴바 -->
+      <nav id="menu-bar">
+        <!-- 파일 메뉴 -->
+        <div class="menu-item" data-menu="file">
+          <span class="menu-label">파일(<u>F</u>)</span>
+          <div class="dropdown-menu">
+            <div class="menu-entry" id="m-new-tab"><span>새 탭</span><kbd>Ctrl+T</kbd></div>
+            <div class="menu-entry" id="m-open"><span>열기...</span><kbd>Ctrl+O</kbd></div>
+            <div class="menu-entry" id="m-save"><span>저장</span><kbd>Ctrl+S</kbd></div>
+            <div class="menu-entry" id="m-save-as"><span>다른 이름으로 저장...</span><kbd>Ctrl+Shift+S</kbd></div>
+            <div class="menu-sep"></div>
+            <div class="menu-entry" id="m-close"><span>탭 닫기</span><kbd>Ctrl+W</kbd></div>
+          </div>
+        </div>
+
+        <!-- 편집 메뉴 -->
+        <div class="menu-item" data-menu="edit">
+          <span class="menu-label">편집(<u>E</u>)</span>
+          <div class="dropdown-menu">
+            <div class="menu-entry" id="m-undo"><span>실행 취소</span><kbd>Ctrl+Z</kbd></div>
+            <div class="menu-entry" id="m-redo"><span>다시 실행</span><kbd>Ctrl+Y</kbd></div>
+            <div class="menu-sep"></div>
+            <div class="menu-entry" id="m-find"><span>찾기</span><kbd>Ctrl+F</kbd></div>
+            <div class="menu-entry" id="m-replace"><span>바꾸기</span><kbd>Ctrl+H</kbd></div>
+          </div>
+        </div>
+
+        <!-- 보기 메뉴 -->
+        <div class="menu-item" data-menu="view">
+          <span class="menu-label">보기(<u>V</u>)</span>
+          <div class="dropdown-menu">
+            <div class="menu-entry" id="m-toggle-md"><span>마크다운 뷰어 분할</span><kbd>Ctrl+P</kbd></div>
+            <div class="menu-entry" id="m-toggle-wrap"><span>자동 줄 바꿈 토글</span><span class="check-mark">✔</span></div>
+          </div>
+        </div>
+
+        <!-- 도움말 메뉴 -->
+        <div class="menu-item" data-menu="help">
+          <span class="menu-label">도움말(<u>H</u>)</span>
+          <div class="dropdown-menu">
+            <div class="menu-entry" id="m-shortcuts"><span>단축키 목록</span><kbd>F1</kbd></div>
+            <div class="menu-sep"></div>
+            <div class="menu-entry" id="m-about"><span>Notepad-- 정보</span></div>
+          </div>
+        </div>
+      </nav>
+
+      <!-- 2. 상단 탭 바 & 빠른 액션 툴바 -->
+      <header id="top-bar">
+        <div id="tab-strip" class="tab-strip">
+          <button id="btn-new-tab" class="icon-btn" title="새 탭 (Ctrl+T)">+</button>
+        </div>
+
+        <div id="toolbar-actions">
+          <button id="btn-open-file" class="action-btn" title="파일 열기 (Ctrl+O)">열기</button>
+          <button id="btn-save-file" class="action-btn" title="저장 (Ctrl+S)">저장</button>
+          <div class="divider"></div>
+          <button id="btn-toggle-md" class="action-btn" title="마크다운 미리보기 분할 (Ctrl+P)">MD 뷰어</button>
+          <button id="btn-toggle-wrap" class="action-btn active" title="자동 줄 바꿈 토글">줄바꿈</button>
+        </div>
+      </header>
+
+      <!-- 3. 중앙 작업 공간 -->
+      <main id="workspace">
+        <div id="editor-container" class="pane">
+          <!-- 전용 찾기 & 바꾸기 플로팅 바 (Ctrl+F / Ctrl+H) -->
+          <div id="search-box" class="search-panel hidden">
+            <div class="search-row">
+              <input type="text" id="find-input" placeholder="찾을 내용..." />
+              <span id="find-count" class="find-count">0/0</span>
+              <button id="btn-find-prev" class="sp-btn" title="이전 (Shift+Enter)">▲</button>
+              <button id="btn-find-next" class="sp-btn" title="다음 (Enter)">▼</button>
+              <div class="sp-divider"></div>
+              <button id="btn-case-match" class="sp-toggle" title="대소문자 구분">Aa</button>
+              <button id="btn-word-match" class="sp-toggle" title="단어 단위">W</button>
+              <button id="btn-regex-match" class="sp-toggle" title="정규식">.*</button>
+              <button id="btn-search-close" class="sp-btn close-btn" title="닫기 (Esc)">✕</button>
+            </div>
+            <div id="replace-row" class="search-row hidden">
+              <input type="text" id="replace-input" placeholder="바꿀 내용..." />
+              <button id="btn-replace-one" class="sp-btn txt-btn">바꾸기</button>
+              <button id="btn-replace-all" class="sp-btn txt-btn">모두 바꾸기</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="preview-container" class="pane markdown-body hidden"></div>
+      </main>
+
+      <!-- 4. 하단 상태바 -->
+      <footer id="status-bar">
+        <div class="status-left">
+          <span id="status-pos">줄 1, 열 1</span>
+          <span class="status-sep">|</span>
+          <span id="status-length">0자 (0줄)</span>
+        </div>
+        <div class="status-right">
+          <span id="status-mode">Plain Text</span>
+          <span class="status-sep">|</span>
+          <span id="status-encoding">UTF-8</span>
+        </div>
+      </footer>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+	  <!-- 무소음 다크 알림 모달 -->
+      <div id="custom-modal" class="custom-modal hidden">
+        <div class="modal-box">
+          <div id="modal-title" class="modal-title"></div>
+          <div id="modal-body" class="modal-body"></div>
+          <button id="modal-close-btn" class="modal-btn">확인</button>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>	
+  </body>
+</html>
