@@ -1,6 +1,7 @@
 # ==========================================
 # 1. Tauri & Rust Build Artifacts (필수)
 # ==========================================
+target/
 src-tauri/target/
 src-tauri/Cargo.lock.backup
 

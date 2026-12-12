@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/v2",
-  "productName": "Notepad--",
-  "version": "0.1.0",
-  "identifier": "com.notepadmn.app",
+  "productName": "TL Pad",
+  "version": "2.0.0",
+  "identifier": "org.toollab.tlpad",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -13,9 +13,12 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "Notepad--",
-        "width": 1000,
-        "height": 700
+        "title": "TL Pad",
+        "theme": "Dark",
+        "width": 1080,
+        "height": 700,
+        "minWidth": 640,
+        "minHeight": 420
       }
     ],
     "security": {

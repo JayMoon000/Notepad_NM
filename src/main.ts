@@ -5,9 +5,14 @@ import { indentWithTab, undo, redo } from "@codemirror/commands";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags as t } from "@lezer/highlight";
 import { marked } from "marked";
+import { domToBlob } from "modern-screenshot";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { readTextFile, writeTextFile } from "@tauri-apps/plugin-fs";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   search,
   SearchQuery,
@@ -36,11 +41,51 @@ interface EditorTab {
   name: string;
   path: string | null;
   content: string;
+  savedContent: string;
   isDirty: boolean;
+}
+
+interface SessionBackupTab {
+  name: string;
+  path: string | null;
+  content: string;
+  savedContent: string;
+  isDirty: boolean;
+}
+
+interface SessionBackupPayload {
+  version: 1;
+  savedAt: number;
+  activeIndex: number;
+  tabs: SessionBackupTab[];
+}
+
+interface OpenedFilePayload {
+  path: string;
+  content: string;
+}
+
+type ThemeMode = "light" | "dark";
+type ConfirmResult = "primary" | "secondary" | "cancel";
+const THEME_STORAGE_KEY = "tl-pad-theme";
+const SESSION_BACKUP_KEY = "tl-pad-session-backup";
+const SESSION_BACKUP_DEBOUNCE_MS = 1000;
+
+function loadSavedTheme(): ThemeMode {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === "dark" || saved === "light") {
+      return saved;
+    }
+  } catch {
+    // localStorage 접근 불가 환경에서는 기본 라이트 모드 사용
+  }
+  return "light";
 }
 
 let tabs: EditorTab[] = [];
 let activeTabId: string = "";
+let currentTheme: ThemeMode = loadSavedTheme();
 let isMarkdownPreview = false;
 let isWordWrap = true;
 let isSwitchingTab = false; // 탭 교체 중 dirty 오감지 방지 플래그
@@ -52,6 +97,8 @@ let isRegexp = false;
 
 const languageCompartment = new Compartment();
 const wrapCompartment = new Compartment();
+const editorThemeCompartment = new Compartment();
+const highlightCompartment = new Compartment();
 
 // DOM 참조
 const tabStrip = document.getElementById("tab-strip")!;
@@ -60,10 +107,19 @@ const btnOpenFile = document.getElementById("btn-open-file")!;
 const btnSaveFile = document.getElementById("btn-save-file")!;
 const btnToggleMd = document.getElementById("btn-toggle-md")!;
 const btnToggleWrap = document.getElementById("btn-toggle-wrap")!;
+const btnCapture = document.getElementById("btn-capture")!;
+const btnToggleTheme = document.getElementById("btn-toggle-theme")!;
+const themeIconMoon = document.getElementById("theme-icon-moon")!;
+const themeIconSun = document.getElementById("theme-icon-sun")!;
+const themeToggleLabel = document.getElementById("theme-toggle-label")!;
+const menuToggleThemeLabel = document.getElementById("m-toggle-theme-label")!;
+const statusBrandBtn = document.getElementById("status-brand")!;
 
 const editorContainer = document.getElementById("editor-container")!;
 const previewContainer = document.getElementById("preview-container")!;
 
+const statusBar = document.getElementById("status-bar")!;
+const statusMessage = document.getElementById("status-message")!;
 const statusPos = document.getElementById("status-pos")!;
 const statusLength = document.getElementById("status-length")!;
 const statusMode = document.getElementById("status-mode")!;
@@ -86,18 +142,93 @@ const btnReplaceAll = document.getElementById("btn-replace-all")!;
 const customModal = document.getElementById("custom-modal")!;
 const modalTitle = document.getElementById("modal-title")!;
 const modalBody = document.getElementById("modal-body")!;
+const modalAboutLinks = document.getElementById("modal-about-links")!;
 const modalCloseBtn = document.getElementById("modal-close-btn")!;
+
+const confirmModal = document.getElementById("confirm-modal")!;
+const confirmModalTitle = document.getElementById("confirm-modal-title")!;
+const confirmModalBody = document.getElementById("confirm-modal-body")!;
+const confirmPrimaryBtn = document.getElementById("confirm-primary-btn")!;
+const confirmSecondaryBtn = document.getElementById("confirm-secondary-btn")!;
+const confirmCancelBtn = document.getElementById("confirm-cancel-btn")!;
+
+const recoveryBanner = document.getElementById("recovery-banner")!;
+const recoveryBannerText = document.getElementById("recovery-banner-text")!;
+const recoveryBannerClose = document.getElementById("recovery-banner-close")!;
+
+let confirmResolver: ((result: ConfirmResult) => void) | null = null;
+let sessionBackupTimer: number | null = null;
+let isHandlingCloseRequest = false;
 
 function showNotice(title: string, message: string) {
   modalTitle.innerText = title;
   modalBody.innerText = message;
+  modalAboutLinks.classList.add("hidden");
   customModal.classList.remove("hidden");
 }
+
+document.querySelectorAll<HTMLAnchorElement>("[data-external-url]").forEach((link) => {
+  link.addEventListener("click", (e) => {
+    e.preventDefault();
+    const url = link.dataset.externalUrl;
+    if (!url) return;
+    void openUrl(url).catch((err) => {
+      showNotice("외부 링크 열기 실패", String(err));
+    });
+  });
+});
 
 modalCloseBtn.addEventListener("click", () => {
   customModal.classList.add("hidden");
   editorView.focus();
 });
+
+function showConfirmDialog(options: {
+  title: string;
+  message: string;
+  primaryLabel: string;
+  secondaryLabel: string;
+  cancelLabel?: string;
+}): Promise<ConfirmResult> {
+  if (confirmResolver) {
+    resolveConfirmDialog("cancel");
+  }
+  confirmModalTitle.innerText = options.title;
+  confirmModalBody.innerText = options.message;
+  confirmPrimaryBtn.innerText = options.primaryLabel;
+  confirmSecondaryBtn.innerText = options.secondaryLabel;
+  confirmCancelBtn.innerText = options.cancelLabel ?? "취소";
+  confirmModal.classList.remove("hidden");
+  confirmPrimaryBtn.focus();
+
+  return new Promise<ConfirmResult>((resolve) => {
+    confirmResolver = resolve;
+  });
+}
+
+function resolveConfirmDialog(result: ConfirmResult) {
+  confirmModal.classList.add("hidden");
+  const resolver = confirmResolver;
+  confirmResolver = null;
+  if (resolver) {
+    resolver(result);
+  }
+  editorView.focus();
+}
+
+confirmPrimaryBtn.addEventListener("click", () => resolveConfirmDialog("primary"));
+confirmSecondaryBtn.addEventListener("click", () => resolveConfirmDialog("secondary"));
+confirmCancelBtn.addEventListener("click", () => resolveConfirmDialog("cancel"));
+
+recoveryBannerClose.addEventListener("click", () => {
+  recoveryBanner.classList.add("hidden");
+  editorView.focus();
+});
+
+function showRecoveryBanner(dirtyCount: number) {
+  recoveryBannerText.innerText = `비정상 종료로 저장되지 않았던 이전 세션의 문서 ${dirtyCount}개를 자동 복구했습니다.`;
+  recoveryBanner.classList.remove("hidden");
+}
 
 // 줄바꿈 정규화 (\r\n -> \n)
 function normalizeText(text: string): string {
@@ -105,8 +236,103 @@ function normalizeText(text: string): string {
 }
 
 // ----------------------------------------------------
-// 2. 가독성 최우선 딥 다크 테마 & 고대비 하이라이트
+// 2. ToolLab 라이트(기본) & 딥 다크 테마 + 고대비 구문 강조 팔레트
 // ----------------------------------------------------
+const customLightTheme = EditorView.theme(
+  {
+    "&": {
+      height: "100%",
+      backgroundColor: "#ffffff",
+      color: "#191f28",
+      fontSize: "14px",
+      fontFamily: '"JetBrains Mono", "Cascadia Code", "Consolas", "Fira Code", "Pretendard", monospace',
+    },
+    ".cm-content": {
+      caretColor: "#2563eb",
+      padding: "10px 0",
+    },
+    "&.cm-focused .cm-cursor": {
+      borderLeftColor: "#2563eb",
+      borderLeftWidth: "2px",
+    },
+    "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection": {
+      backgroundColor: "rgba(37, 99, 235, 0.16) !important",
+    },
+    ".cm-gutters": {
+      backgroundColor: "#f3f5f8",
+      color: "#64748b",
+      borderRight: "1px solid #cbd5e1",
+      paddingRight: "8px",
+    },
+    ".cm-activeLine": {
+      backgroundColor: "#f8fafc",
+    },
+    ".cm-activeLineGutter": {
+      backgroundColor: "#eff6ff",
+      color: "#1d4ed8",
+      fontWeight: "600",
+    },
+  },
+  { dark: false }
+);
+
+const lightHighContrastHighlight = HighlightStyle.define([
+  {
+    tag: [t.propertyName, t.attributeName, t.definition(t.name), t.function(t.variableName), t.link, t.url],
+    color: "#1d4ed8",
+  },
+  {
+    tag: [t.heading, t.heading1, t.heading2, t.heading3, t.heading4],
+    color: "#1d4ed8",
+    fontWeight: "700",
+  },
+  {
+    tag: [t.string, t.special(t.string), t.regexp, t.inserted],
+    color: "#047857",
+  },
+  {
+    tag: [t.number, t.integer, t.float, t.bool, t.null, t.atom, t.escape, t.constant(t.name)],
+    color: "#b45309",
+    fontWeight: "600",
+  },
+  {
+    tag: [t.keyword, t.modifier, t.controlKeyword, t.definitionKeyword, t.moduleKeyword, t.operatorKeyword],
+    color: "#6d28d9",
+    fontWeight: "600",
+  },
+  {
+    tag: [t.operator, t.tagName, t.typeName, t.className, t.namespace, t.macroName, t.meta, t.processingInstruction],
+    color: "#be185d",
+  },
+  {
+    tag: [t.emphasis],
+    color: "#be185d",
+    fontStyle: "italic",
+  },
+  {
+    tag: [t.strong],
+    color: "#191f28",
+    fontWeight: "700",
+  },
+  {
+    tag: [t.comment, t.lineComment, t.blockComment, t.docComment, t.quote],
+    color: "#64748b",
+    fontStyle: "italic",
+  },
+  {
+    tag: [t.punctuation, t.bracket, t.separator],
+    color: "#334155",
+  },
+  {
+    tag: [t.variableName],
+    color: "#191f28",
+  },
+  {
+    tag: [t.deleted, t.invalid],
+    color: "#dc2626",
+  },
+]);
+
 const customDarkTheme = EditorView.theme(
   {
     "&": {
@@ -114,7 +340,7 @@ const customDarkTheme = EditorView.theme(
       backgroundColor: "transparent",
       color: "#f8fafc",
       fontSize: "14px",
-      fontFamily: '"Consolas", "Cascadia Code", "Fira Code", monospace',
+      fontFamily: '"JetBrains Mono", "Cascadia Code", "Consolas", "Fira Code", "Pretendard", monospace',
     },
     ".cm-content": {
       caretColor: "#38bdf8",
@@ -145,7 +371,7 @@ const customDarkTheme = EditorView.theme(
   { dark: true }
 );
 
-const highContrastHighlight = HighlightStyle.define([
+const darkHighContrastHighlight = HighlightStyle.define([
   { tag: [t.propertyName, t.attributeName, t.definition(t.name)], color: "#38bdf8" },
   { tag: [t.string, t.special(t.string)], color: "#4ade80" },
   { tag: [t.number, t.bool, t.null, t.atom], color: "#fb923c", fontWeight: "600" },
@@ -270,9 +496,11 @@ const editorView = new EditorView({
     extensions: [
       basicSetup,
       search({ top: false }),
-      customDarkTheme,
-      syntaxHighlighting(highContrastHighlight),
-      indentedLineWrap, // <-- 여기에 추가!
+      editorThemeCompartment.of(currentTheme === "dark" ? customDarkTheme : customLightTheme),
+      highlightCompartment.of(
+        syntaxHighlighting(currentTheme === "dark" ? darkHighContrastHighlight : lightHighContrastHighlight)
+      ),
+      indentedLineWrap,
       keymap.of([indentWithTab]),
       wrapCompartment.of(EditorView.lineWrapping),
       languageCompartment.of([]),
@@ -288,6 +516,46 @@ const editorView = new EditorView({
   }),
   parent: editorContainer,
 });
+
+function applyTheme(theme: ThemeMode, persist = true) {
+  currentTheme = theme;
+  const isDark = theme === "dark";
+
+  document.body.classList.toggle("dark-theme", isDark);
+  document.body.classList.toggle("light-theme", !isDark);
+
+  themeIconMoon.classList.toggle("hidden", isDark);
+  themeIconSun.classList.toggle("hidden", !isDark);
+  themeToggleLabel.innerText = isDark ? "라이트" : "다크";
+  menuToggleThemeLabel.innerText = isDark ? "라이트 모드로 전환" : "다크 모드로 전환";
+  btnToggleTheme.setAttribute(
+    "title",
+    isDark ? "라이트 모드로 전환 (Ctrl+Shift+D)" : "다크 모드로 전환 (Ctrl+Shift+D)"
+  );
+
+  editorView.dispatch({
+    effects: [
+      editorThemeCompartment.reconfigure(isDark ? customDarkTheme : customLightTheme),
+      highlightCompartment.reconfigure(
+        syntaxHighlighting(isDark ? darkHighContrastHighlight : lightHighContrastHighlight)
+      ),
+    ],
+  });
+
+  if (persist) {
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // ignore storage errors
+    }
+  }
+}
+
+function toggleTheme() {
+  applyTheme(currentTheme === "dark" ? "light" : "dark", true);
+}
+
+applyTheme(currentTheme, false);
 
 // ----------------------------------------------------
 // 5. 라인 넘버 클릭 & 드래그 선택
@@ -340,20 +608,143 @@ editorContainer.addEventListener("mousedown", (e: MouseEvent) => {
 });
 
 // ----------------------------------------------------
-// 6. 탭 시스템
+// 6. 탭 시스템 & 임시 세션 백업/복구
 // ----------------------------------------------------
-function createNewTab(name = "제목 없음.txt", content = "", path: string | null = null): EditorTab {
+function syncActiveTabContent() {
+  const currentActive = tabs.find((t) => t.id === activeTabId);
+  if (!currentActive) return;
+  const currentDoc = normalizeText(editorView.state.doc.toString());
+  currentActive.content = currentDoc;
+  currentActive.isDirty = currentDoc !== currentActive.savedContent;
+}
+
+function clearSessionBackup() {
+  if (sessionBackupTimer !== null) {
+    window.clearTimeout(sessionBackupTimer);
+    sessionBackupTimer = null;
+  }
+  try {
+    window.localStorage.removeItem(SESSION_BACKUP_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function persistSessionBackupNow() {
+  if (sessionBackupTimer !== null) {
+    window.clearTimeout(sessionBackupTimer);
+    sessionBackupTimer = null;
+  }
+
+  syncActiveTabContent();
+
+  const hasDirtyTab = tabs.some((t) => t.isDirty);
+  if (!hasDirtyTab) {
+    clearSessionBackup();
+    return;
+  }
+
+  const activeIndex = Math.max(
+    0,
+    tabs.findIndex((t) => t.id === activeTabId)
+  );
+  const payload: SessionBackupPayload = {
+    version: 1,
+    savedAt: Date.now(),
+    activeIndex,
+    tabs: tabs.map((t) => ({
+      name: t.name,
+      path: t.path,
+      content: t.content,
+      savedContent: t.savedContent,
+      isDirty: t.isDirty,
+    })),
+  };
+
+  try {
+    window.localStorage.setItem(SESSION_BACKUP_KEY, JSON.stringify(payload));
+  } catch (err) {
+    console.warn("세션 임시 백업 저장 실패:", err);
+  }
+}
+
+function scheduleSessionBackup() {
+  if (sessionBackupTimer !== null) {
+    window.clearTimeout(sessionBackupTimer);
+  }
+  sessionBackupTimer = window.setTimeout(() => {
+    sessionBackupTimer = null;
+    persistSessionBackupNow();
+  }, SESSION_BACKUP_DEBOUNCE_MS);
+}
+
+function loadSessionBackup(): SessionBackupPayload | null {
+  try {
+    const raw = window.localStorage.getItem(SESSION_BACKUP_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SessionBackupPayload>;
+    if (!parsed || !Array.isArray(parsed.tabs) || parsed.tabs.length === 0) {
+      return null;
+    }
+    const validTabs: SessionBackupTab[] = parsed.tabs
+      .filter((t): t is SessionBackupTab => Boolean(t && typeof t.name === "string" && typeof t.content === "string"))
+      .map((t) => {
+        const content = normalizeText(t.content);
+        const savedContent = typeof t.savedContent === "string" ? normalizeText(t.savedContent) : "";
+        const isDirty = Boolean(t.isDirty) || content !== savedContent;
+        return {
+          name: t.name,
+          path: typeof t.path === "string" ? t.path : null,
+          content,
+          savedContent,
+          isDirty,
+        };
+      });
+
+    if (validTabs.length === 0 || !validTabs.some((t) => t.isDirty)) {
+      return null;
+    }
+
+    const activeIndex =
+      typeof parsed.activeIndex === "number" && parsed.activeIndex >= 0 && parsed.activeIndex < validTabs.length
+        ? parsed.activeIndex
+        : 0;
+
+    return {
+      version: 1,
+      savedAt: typeof parsed.savedAt === "number" ? parsed.savedAt : Date.now(),
+      activeIndex,
+      tabs: validTabs,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function createNewTab(
+  name = "제목 없음.txt",
+  content = "",
+  path: string | null = null,
+  options?: { savedContent?: string; isDirty?: boolean; activate?: boolean }
+): EditorTab {
   const cleanContent = normalizeText(content);
+  const savedContent =
+    options?.savedContent !== undefined ? normalizeText(options.savedContent) : cleanContent;
+  const isDirty = options?.isDirty !== undefined ? options.isDirty : cleanContent !== savedContent;
+
   const newTab: EditorTab = {
     id: `tab-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
     name,
     path,
     content: cleanContent,
-    isDirty: false,
+    savedContent,
+    isDirty,
   };
   tabs.push(newTab);
   renderTabs();
-  switchTab(newTab.id);
+  if (options?.activate !== false) {
+    switchTab(newTab.id);
+  }
   return newTab;
 }
 
@@ -363,19 +754,29 @@ function renderTabs() {
 
   tabs.forEach((tab) => {
     const tabEl = document.createElement("div");
-    tabEl.className = `tab-item ${tab.id === activeTabId ? "active" : ""}`;
+    tabEl.className = `tab-item ${tab.id === activeTabId ? "active" : ""} ${tab.isDirty ? "is-dirty" : ""}`;
     tabEl.dataset.id = tab.id;
+    tabEl.title = `${tab.path || tab.name}${tab.isDirty ? " (저장되지 않음)" : ""}`;
 
     const titleSpan = document.createElement("span");
-    titleSpan.innerText = `${tab.name}${tab.isDirty ? " *" : ""}`;
+    titleSpan.className = "tab-title";
+    titleSpan.innerText = tab.name;
     tabEl.appendChild(titleSpan);
+
+    if (tab.isDirty) {
+      const dirtyDot = document.createElement("span");
+      dirtyDot.className = "tab-dirty-dot";
+      dirtyDot.innerText = "•";
+      dirtyDot.setAttribute("aria-label", "저장되지 않음");
+      tabEl.appendChild(dirtyDot);
+    }
 
     const closeSpan = document.createElement("span");
     closeSpan.className = "tab-close";
     closeSpan.innerHTML = "&times;";
     closeSpan.onclick = (e) => {
       e.stopPropagation();
-      closeTab(tab.id);
+      void closeTab(tab.id);
     };
     tabEl.appendChild(closeSpan);
 
@@ -384,7 +785,7 @@ function renderTabs() {
     tabEl.onauxclick = (e) => {
       if (e.button === 1) {
         e.preventDefault();
-        closeTab(tab.id);
+        void closeTab(tab.id);
       }
     };
 
@@ -396,10 +797,11 @@ function switchTab(tabId: string) {
   const targetTab = tabs.find((t) => t.id === tabId);
   if (!targetTab) return;
 
-  // 현재 활성 탭 본문 보존
+  // 현재 활성 탭 본문 보존 (다른 탭으로 전환할 때만)
   const currentActive = tabs.find((t) => t.id === activeTabId);
-  if (currentActive) {
+  if (currentActive && currentActive.id !== tabId) {
     currentActive.content = normalizeText(editorView.state.doc.toString());
+    currentActive.isDirty = currentActive.content !== currentActive.savedContent;
   }
 
   activeTabId = tabId;
@@ -413,6 +815,8 @@ function switchTab(tabId: string) {
   isSwitchingTab = false;
 
   renderTabs();
+  const activeTabEl = tabStrip.querySelector<HTMLElement>(".tab-item.active");
+  activeTabEl?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
   updateStatusBar();
 
   if (isMarkdownPreview) {
@@ -420,29 +824,50 @@ function switchTab(tabId: string) {
   }
 }
 
-function closeTab(tabId: string) {
+async function closeTab(tabId: string) {
+  if (confirmResolver) return;
+
+  syncActiveTabContent();
+
   const targetIdx = tabs.findIndex((t) => t.id === tabId);
   if (targetIdx === -1) return;
 
   const targetTab = tabs[targetIdx];
   if (targetTab.isDirty) {
-    const ok = confirm(`'${targetTab.name}' 파일의 변경사항이 저장되지 않았습니다. 닫으시겠습니까?`);
-    if (!ok) return;
+    const choice = await showConfirmDialog({
+      title: "저장하지 않은 변경 사항",
+      message: `'${targetTab.name}'의 변경 사항을 저장하시겠습니까?`,
+      primaryLabel: "저장",
+      secondaryLabel: "저장 안 함",
+      cancelLabel: "취소",
+    });
+
+    if (choice === "cancel") return;
+
+    if (choice === "primary") {
+      const saved = await saveTab(targetTab);
+      if (!saved) return;
+    }
   }
 
-  tabs.splice(targetIdx, 1);
+  const latestIdx = tabs.findIndex((t) => t.id === tabId);
+  if (latestIdx === -1) return;
+  tabs.splice(latestIdx, 1);
 
   if (tabs.length === 0) {
     createNewTab();
+    persistSessionBackupNow();
     return;
   }
 
   if (activeTabId === tabId) {
-    const nextIdx = Math.max(0, targetIdx - 1);
+    const nextIdx = Math.max(0, latestIdx - 1);
     switchTab(tabs[nextIdx].id);
   } else {
     renderTabs();
   }
+
+  persistSessionBackupNow();
 }
 
 function handleDocumentChange() {
@@ -450,12 +875,15 @@ function handleDocumentChange() {
   if (!currentActive) return;
 
   const currentDoc = normalizeText(editorView.state.doc.toString());
-  const isChanged = currentDoc !== currentActive.content;
+  currentActive.content = currentDoc;
+  const isChanged = currentDoc !== currentActive.savedContent;
 
   if (currentActive.isDirty !== isChanged) {
     currentActive.isDirty = isChanged;
     renderTabs();
   }
+
+  scheduleSessionBackup();
 
   if (isMarkdownPreview) {
     updateMarkdownPreview();
@@ -609,8 +1037,81 @@ btnReplaceAll.addEventListener("click", () => {
 });
 
 // ----------------------------------------------------
-// 9. 상태바 업데이트
+// 9. 상태바 업데이트 & 화면 캡처
 // ----------------------------------------------------
+let statusNoticeTimer: number | null = null;
+let isCapturing = false;
+
+function showStatusNotice(message: string, isError = false, durationMs = 2500) {
+  if (statusNoticeTimer !== null) {
+    window.clearTimeout(statusNoticeTimer);
+    statusNoticeTimer = null;
+  }
+
+  statusMessage.innerText = message;
+  statusMessage.classList.toggle("error", isError);
+  statusMessage.classList.remove("hidden");
+  statusBar.classList.add("is-noticing");
+
+  statusNoticeTimer = window.setTimeout(() => {
+    statusMessage.classList.add("hidden");
+    statusMessage.classList.remove("error");
+    statusBar.classList.remove("is-noticing");
+    statusNoticeTimer = null;
+    updateStatusBar();
+  }, durationMs);
+}
+
+async function handleCaptureScreen() {
+  if (isCapturing) return;
+  isCapturing = true;
+
+  btnCapture.blur();
+  if (document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur();
+  }
+  document.body.classList.add("is-capturing");
+
+  try {
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => resolve());
+    });
+
+    const targetEl = document.getElementById("app") || document.body;
+    const blob = await domToBlob(targetEl, {
+      type: "image/png",
+      scale: window.devicePixelRatio || 1,
+      width: window.innerWidth,
+      height: window.innerHeight,
+      backgroundColor: currentTheme === "dark" ? "#0b0f19" : "#ffffff",
+      features: {
+        restoreScrollPosition: true,
+      },
+    });
+
+    if (!blob) {
+      throw new Error("PNG 이미지 생성에 실패했습니다.");
+    }
+
+    if (!navigator.clipboard || typeof ClipboardItem === "undefined") {
+      throw new Error("현재 환경에서 이미지 클립보드 복사를 지원하지 않습니다.");
+    }
+
+    await navigator.clipboard.write([
+      new ClipboardItem({ "image/png": blob }),
+    ]);
+
+    showStatusNotice("화면 캡처가 클립보드에 복사되었습니다.", false, 2500);
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    showStatusNotice(`캡처 실패: ${errMsg}`, true, 2500);
+  } finally {
+    document.body.classList.remove("is-capturing");
+    isCapturing = false;
+    editorView.focus();
+  }
+}
+
 function updateStatusBar() {
   const state = editorView.state;
   const pos = state.selection.main.head;
@@ -637,6 +1138,40 @@ const SUPPORTED_FILTERS = [
   { name: "모든 파일 (*.*)", extensions: ["*"] },
 ];
 
+function normalizeFilePath(filePath: string): string {
+  return filePath.trim().replace(/\\/g, "/").toLowerCase();
+}
+
+function findExistingTabByPath(filePath: string): EditorTab | undefined {
+  const target = normalizeFilePath(filePath);
+  return tabs.find((t) => t.path !== null && normalizeFilePath(t.path) === target);
+}
+
+function loadFileIntoEditor(filePath: string, fileContent: string) {
+  const existingTab = findExistingTabByPath(filePath);
+  if (existingTab) {
+    switchTab(existingTab.id);
+    editorView.focus();
+    return;
+  }
+
+  const fileName = filePath.split(/[\\/]/).pop() || "문서.txt";
+  const currentTab = tabs.find((t) => t.id === activeTabId);
+
+  if (currentTab && !currentTab.path && !currentTab.isDirty && currentTab.content === "") {
+    const cleanContent = normalizeText(fileContent);
+    currentTab.name = fileName;
+    currentTab.path = filePath;
+    currentTab.content = cleanContent;
+    currentTab.savedContent = cleanContent;
+    currentTab.isDirty = false;
+    switchTab(currentTab.id);
+  } else {
+    createNewTab(fileName, fileContent, filePath);
+  }
+  editorView.focus();
+}
+
 async function handleOpenFile() {
   try {
     const selected = await open({
@@ -645,75 +1180,94 @@ async function handleOpenFile() {
     });
 
     if (selected && typeof selected === "string") {
-      const fileContent = await readTextFile(selected);
-      const fileName = selected.split(/[\\/]/).pop() || "문서.txt";
-
-      const currentTab = tabs.find((t) => t.id === activeTabId);
-      if (currentTab && !currentTab.path && !currentTab.isDirty && currentTab.content === "") {
-        currentTab.name = fileName;
-        currentTab.path = selected;
-        currentTab.content = normalizeText(fileContent);
-        currentTab.isDirty = false;
-        switchTab(currentTab.id);
-      } else {
-        createNewTab(fileName, fileContent, selected);
+      const existingTab = findExistingTabByPath(selected);
+      if (existingTab) {
+        switchTab(existingTab.id);
+        editorView.focus();
+        return;
       }
+      const fileContent = await readTextFile(selected);
+      loadFileIntoEditor(selected, fileContent);
     }
   } catch (err) {
     showNotice("파일 열기 실패", String(err));
   }
 }
 
-async function handleSaveFile() {
-  const currentTab = tabs.find((t) => t.id === activeTabId);
-  if (!currentTab) return;
+function getTabRawContent(tab: EditorTab): string {
+  if (tab.id === activeTabId) {
+    return editorView.state.doc.toString();
+  }
+  return tab.content;
+}
 
-  if (!currentTab.path) {
-    await handleSaveAsFile();
-    return;
+async function saveTab(tab: EditorTab): Promise<boolean> {
+  if (!tab.path) {
+    return saveTabAs(tab);
   }
 
-  const currentContent = editorView.state.doc.toString();
+  const currentContent = getTabRawContent(tab);
   try {
-    await writeTextFile(currentTab.path, currentContent);
-    currentTab.content = normalizeText(currentContent);
-    currentTab.isDirty = false;
+    await writeTextFile(tab.path, currentContent);
+    const normalized = normalizeText(currentContent);
+    tab.content = normalized;
+    tab.savedContent = normalized;
+    tab.isDirty = false;
     renderTabs();
     updateStatusBar();
+    persistSessionBackupNow();
+    return true;
   } catch (err) {
     showNotice("저장 실패", String(err));
+    return false;
   }
 }
 
-async function handleSaveAsFile() {
-  const currentTab = tabs.find((t) => t.id === activeTabId);
-  if (!currentTab) return;
-
-  const currentContent = editorView.state.doc.toString();
+async function saveTabAs(tab: EditorTab): Promise<boolean> {
+  const currentContent = getTabRawContent(tab);
 
   try {
     const savePath = await save({
-      defaultPath: currentTab.path || currentTab.name,
+      defaultPath: tab.path || tab.name,
       filters: SUPPORTED_FILTERS,
     });
 
-    if (!savePath) return;
+    if (!savePath) return false;
 
     await writeTextFile(savePath, currentContent);
-    currentTab.path = savePath;
-    currentTab.name = savePath.split(/[\\/]/).pop() || currentTab.name;
-    currentTab.content = normalizeText(currentContent);
-    currentTab.isDirty = false;
+    const normalized = normalizeText(currentContent);
+    tab.path = savePath;
+    tab.name = savePath.split(/[\\/]/).pop() || tab.name;
+    tab.content = normalized;
+    tab.savedContent = normalized;
+    tab.isDirty = false;
 
-    editorView.dispatch({
-      effects: languageCompartment.reconfigure(getLanguageSupport(currentTab.name)),
-    });
+    if (tab.id === activeTabId) {
+      editorView.dispatch({
+        effects: languageCompartment.reconfigure(getLanguageSupport(tab.name)),
+      });
+    }
 
     renderTabs();
     updateStatusBar();
+    persistSessionBackupNow();
+    return true;
   } catch (err) {
     showNotice("다른 이름으로 저장 실패", String(err));
+    return false;
   }
+}
+
+async function handleSaveFile(): Promise<boolean> {
+  const currentTab = tabs.find((t) => t.id === activeTabId);
+  if (!currentTab) return false;
+  return saveTab(currentTab);
+}
+
+async function handleSaveAsFile(): Promise<boolean> {
+  const currentTab = tabs.find((t) => t.id === activeTabId);
+  if (!currentTab) return false;
+  return saveTabAs(currentTab);
 }
 
 // ----------------------------------------------------
@@ -744,7 +1298,9 @@ document.getElementById("m-new-tab")!.addEventListener("click", () => createNewT
 document.getElementById("m-open")!.addEventListener("click", handleOpenFile);
 document.getElementById("m-save")!.addEventListener("click", handleSaveFile);
 document.getElementById("m-save-as")!.addEventListener("click", handleSaveAsFile);
-document.getElementById("m-close")!.addEventListener("click", () => activeTabId && closeTab(activeTabId));
+document.getElementById("m-close")!.addEventListener("click", () => {
+  if (activeTabId) void closeTab(activeTabId);
+});
 
 document.getElementById("m-undo")!.addEventListener("click", () => undo(editorView));
 document.getElementById("m-redo")!.addEventListener("click", () => redo(editorView));
@@ -753,10 +1309,19 @@ document.getElementById("m-replace")!.addEventListener("click", () => openSearch
 
 document.getElementById("m-toggle-md")!.addEventListener("click", toggleMarkdownPreview);
 document.getElementById("m-toggle-wrap")!.addEventListener("click", toggleWordWrap);
+document.getElementById("m-toggle-theme")!.addEventListener("click", toggleTheme);
+
+function showAboutModal() {
+  showNotice(
+    "TL Pad 정보",
+    "TL Pad v2.0.0 — by ToolLab (toollab.org)\n군더더기를 뺀 초경량 멀티탭 텍스트·마크다운·코드 에디터\nBuilt with Tauri v2 + CodeMirror 6"
+  );
+  modalAboutLinks.classList.remove("hidden");
+}
 
 document.getElementById("m-shortcuts")!.addEventListener("click", () => {
   showNotice(
-    "Notepad-- 핵심 단축키 안내",
+    "TL Pad 핵심 단축키 안내",
     "• Ctrl + T / N : 새 탭 열기\n" +
     "• Ctrl + O : 파일 열기\n" +
     "• Ctrl + S : 파일 저장\n" +
@@ -765,22 +1330,36 @@ document.getElementById("m-shortcuts")!.addEventListener("click", () => {
     "• Ctrl + F : 찾기 바 열기\n" +
     "• Ctrl + H : 바꾸기 바 열기\n" +
     "• Ctrl + P : 마크다운 실시간 뷰어 분할 토글\n" +
+    "• Ctrl + Shift + C : 현재 화면 캡처 (클립보드 복사)\n" +
+    "• Ctrl + Shift + D : 라이트 / 다크 모드 전환\n" +
     "• 라인 넘버 클릭/드래그 : 줄 단위 전체 선택\n" +
     "• 탐색기 파일 드래그앤드롭 : 새 탭으로 즉시 열기\n" +
     "• Esc : 검색창 및 팝업 닫기"
   );
 });
 
-document.getElementById("m-about")!.addEventListener("click", () => {
-  showNotice(
-    "Notepad-- 정보",
-    "Notepad-- v0.1.0\n군더더기를 뺀 초경량 개발자 전용 에디터\nBuilt with Tauri v2 + CodeMirror 6"
-  );
-});
+document.getElementById("m-about")!.addEventListener("click", showAboutModal);
+statusBrandBtn.addEventListener("click", showAboutModal);
+
+tabStrip.addEventListener(
+  "wheel",
+  (e: WheelEvent) => {
+    if (tabStrip.scrollWidth <= tabStrip.clientWidth) return;
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      e.preventDefault();
+      (e.currentTarget as HTMLElement).scrollLeft += e.deltaY;
+    }
+  },
+  { passive: false }
+);
 
 btnNewTab.addEventListener("click", () => createNewTab());
 btnOpenFile.addEventListener("click", handleOpenFile);
 btnSaveFile.addEventListener("click", handleSaveFile);
+btnCapture.addEventListener("click", () => {
+  void handleCaptureScreen();
+});
+btnToggleTheme.addEventListener("click", toggleTheme);
 
 window.addEventListener(
   "keydown",
@@ -791,6 +1370,12 @@ window.addEventListener(
     } else if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "s") {
       e.preventDefault();
       handleSaveFile();
+    } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "c") {
+      e.preventDefault();
+      void handleCaptureScreen();
+    } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "d") {
+      e.preventDefault();
+      toggleTheme();
     } else if (e.ctrlKey && (e.key.toLowerCase() === "n" || e.key.toLowerCase() === "t")) {
       e.preventDefault();
       createNewTab();
@@ -799,7 +1384,7 @@ window.addEventListener(
       handleOpenFile();
     } else if (e.ctrlKey && e.key.toLowerCase() === "w") {
       e.preventDefault();
-      if (activeTabId) closeTab(activeTabId);
+      if (activeTabId) void closeTab(activeTabId);
     } else if (e.ctrlKey && e.key.toLowerCase() === "f") {
       e.preventDefault();
       openSearch(false);
@@ -813,7 +1398,14 @@ window.addEventListener(
       e.preventDefault();
       document.getElementById("m-shortcuts")!.click();
     } else if (e.key === "Escape") {
-      closeSearch();
+      if (!confirmModal.classList.contains("hidden")) {
+        resolveConfirmDialog("cancel");
+      } else if (!customModal.classList.contains("hidden")) {
+        customModal.classList.add("hidden");
+        editorView.focus();
+      } else {
+        closeSearch();
+      }
     }
   },
   { capture: true }
@@ -822,23 +1414,33 @@ window.addEventListener(
 // ----------------------------------------------------
 // 12. 드래그 앤 드롭 파일 열기
 // ----------------------------------------------------
+async function bringWindowToFront() {
+  try {
+    const appWindow = getCurrentWindow();
+    await appWindow.unminimize();
+    await appWindow.setAlwaysOnTop(true);
+    await appWindow.setFocus();
+    await appWindow.setAlwaysOnTop(false);
+    editorView.focus();
+  } catch (err) {
+    console.warn("창 포커스 전환 실패:", err);
+  }
+}
+
 async function openDroppedFilePath(filePath: string) {
   try {
-    const fileContent = await readTextFile(filePath);
-    const fileName = filePath.split(/[\\/]/).pop() || "문서.txt";
-
-    const currentTab = tabs.find((t) => t.id === activeTabId);
-    if (currentTab && !currentTab.path && !currentTab.isDirty && currentTab.content === "") {
-      currentTab.name = fileName;
-      currentTab.path = filePath;
-      currentTab.content = normalizeText(fileContent);
-      currentTab.isDirty = false;
-      switchTab(currentTab.id);
-    } else {
-      createNewTab(fileName, fileContent, filePath);
+    const existingTab = findExistingTabByPath(filePath);
+    if (existingTab) {
+      switchTab(existingTab.id);
+      editorView.focus();
+      return;
     }
+
+    const payload = await invoke<OpenedFilePayload | null>("read_cli_file", { path: filePath }).catch(() => null);
+    const fileContent = payload ? payload.content : await readTextFile(filePath);
+    loadFileIntoEditor(filePath, fileContent);
   } catch (err) {
-    console.error("드롭 파일 열기 실패:", err);
+    console.error("파일 열기 실패:", err);
   }
 }
 
@@ -848,6 +1450,7 @@ try {
       for (const p of event.payload.paths) {
         await openDroppedFilePath(p);
       }
+      await bringWindowToFront();
     }
   });
 } catch (err) {
@@ -858,6 +1461,154 @@ window.addEventListener("dragover", (e) => e.preventDefault());
 window.addEventListener("drop", (e) => e.preventDefault());
 
 // ----------------------------------------------------
-// 13. 초기 실행
+// 13. 초기 실행 (CLI 실행 인자 확인 및 싱글 인스턴스 이벤트 연동)
 // ----------------------------------------------------
-createNewTab("새 텍스트.txt", "# Notepad-- 에 오신 것을 환영합니다!\n\n- 파일 저장 및 다른 이름으로 저장(Ctrl+Shift+S) 지원\n- 왼쪽 라인 넘버 클릭/드래그로 줄 단위 선택 가능\n- 파일 탐색기에서 파일을 끌어다 놓으면 새 탭으로 즉시 열립니다.\n");
+async function registerSingleInstanceListener() {
+  try {
+    await listen<string>("open-file-from-cli", async (event) => {
+      const filePath = event.payload;
+      if (!filePath || filePath.startsWith("-")) return;
+
+      const existingTab = findExistingTabByPath(filePath);
+      if (existingTab) {
+        switchTab(existingTab.id);
+      } else {
+        await openDroppedFilePath(filePath);
+      }
+      await bringWindowToFront();
+    });
+  } catch (err) {
+    console.warn("싱글 인스턴스 이벤트 리스너 등록 실패:", err);
+  }
+}
+
+async function handleAppCloseRequest() {
+  if (isHandlingCloseRequest) return;
+  isHandlingCloseRequest = true;
+
+  try {
+    syncActiveTabContent();
+    const dirtyTabs = tabs.filter((t) => t.isDirty);
+
+    if (dirtyTabs.length === 0) {
+      clearSessionBackup();
+      await invoke("confirm_app_exit");
+      return;
+    }
+
+    const dirtyList = dirtyTabs.map((t) => `• ${t.name}`).join("\n");
+    const choice = await showConfirmDialog({
+      title: "저장하지 않은 문서 확인",
+      message: `저장하지 않은 문서가 ${dirtyTabs.length}개 있습니다.\n종료하기 전에 저장하시겠습니까?\n\n${dirtyList}`,
+      primaryLabel: "모두 저장 후 종료",
+      secondaryLabel: "저장하지 않고 종료",
+      cancelLabel: "취소",
+    });
+
+    if (choice === "cancel") {
+      return;
+    }
+
+    if (choice === "secondary") {
+      clearSessionBackup();
+      await invoke("confirm_app_exit");
+      return;
+    }
+
+    for (const tab of dirtyTabs) {
+      switchTab(tab.id);
+      const saved = await saveTab(tab);
+      if (!saved) {
+        return;
+      }
+    }
+
+    clearSessionBackup();
+    await invoke("confirm_app_exit");
+  } finally {
+    isHandlingCloseRequest = false;
+  }
+}
+
+async function registerAppCloseListener() {
+  try {
+    await listen("app-close-requested", () => {
+      void handleAppCloseRequest();
+    });
+  } catch (err) {
+    console.warn("앱 종료 확인 리스너 등록 실패:", err);
+  }
+}
+
+function restoreSessionBackupIfAvailable(): boolean {
+  const backup = loadSessionBackup();
+  if (!backup) return false;
+
+  tabs = [];
+  activeTabId = "";
+
+  backup.tabs.forEach((tab) => {
+    createNewTab(tab.name, tab.content, tab.path, {
+      savedContent: tab.savedContent,
+      isDirty: tab.isDirty,
+      activate: false,
+    });
+  });
+
+  const targetTab = tabs[backup.activeIndex] || tabs[0];
+  if (targetTab) {
+    switchTab(targetTab.id);
+  }
+
+  const dirtyCount = tabs.filter((t) => t.isDirty).length;
+  showRecoveryBanner(dirtyCount);
+  persistSessionBackupNow();
+  return true;
+}
+
+async function initApp() {
+  await registerSingleInstanceListener();
+  await registerAppCloseListener();
+
+  const restored = restoreSessionBackupIfAvailable();
+  if (!restored) {
+    createNewTab("제목 없음.txt", "");
+  }
+
+  try {
+    const openedFile = await invoke<OpenedFilePayload | null>("get_opened_file");
+    if (openedFile && openedFile.path && !openedFile.path.startsWith("-")) {
+      loadFileIntoEditor(openedFile.path, openedFile.content);
+      editorView.focus();
+      return;
+    }
+  } catch (err) {
+    console.warn("실행 인자 파일 확인 실패:", err);
+  }
+
+  if (restored) {
+    editorView.focus();
+    return;
+  }
+
+  // 전달된 파일이 없을 경우 기본 환영 안내 탭 표시 (수정 전까지 isDirty = false 유지)
+  const currentTab = tabs.find((t) => t.id === activeTabId);
+  if (currentTab && !currentTab.path && !currentTab.isDirty && currentTab.content === "") {
+    const welcomeText = normalizeText(
+      "# TL Pad 에 오신 것을 환영합니다!\n\n- ToolLab Master CI 라이트 모드(기본) 및 우측 상단 원클릭 다크 모드 전환(Ctrl+Shift+D) 지원\n- 우측 상단 [캡처] 버튼(Ctrl+Shift+C)으로 작성 중인 문서/코드 화면을 깔끔한 이미지로 저장·복사할 수 있습니다.\n- 파일 저장 및 다른 이름으로 저장(Ctrl+Shift+S) 지원\n- 왼쪽 라인 넘버 클릭/드래그로 줄 단위 선택 가능\n- 파일 탐색기에서 파일을 끌어다 놓으면 새 탭으로 즉시 열립니다.\n"
+    );
+    currentTab.name = "새 텍스트.txt";
+    currentTab.content = welcomeText;
+    currentTab.savedContent = welcomeText;
+    currentTab.isDirty = false;
+    switchTab(currentTab.id);
+  }
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", () => {
+    void initApp();
+  });
+} else {
+  void initApp();
+}

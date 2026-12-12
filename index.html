@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Notepad--</title>
+    <title>TL Pad</title>
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
-  <body class="dark-theme">
+  <body class="light-theme">
     <div id="app">
       <!-- 1. 최상단 클래식 메뉴바 -->
       <nav id="menu-bar">
@@ -41,6 +41,8 @@
           <div class="dropdown-menu">
             <div class="menu-entry" id="m-toggle-md"><span>마크다운 뷰어 분할</span><kbd>Ctrl+P</kbd></div>
             <div class="menu-entry" id="m-toggle-wrap"><span>자동 줄 바꿈 토글</span><span class="check-mark">✔</span></div>
+            <div class="menu-sep"></div>
+            <div class="menu-entry" id="m-toggle-theme"><span id="m-toggle-theme-label">다크 모드로 전환</span><kbd>Ctrl+Shift+D</kbd></div>
           </div>
         </div>
 
@@ -50,7 +52,7 @@
           <div class="dropdown-menu">
             <div class="menu-entry" id="m-shortcuts"><span>단축키 목록</span><kbd>F1</kbd></div>
             <div class="menu-sep"></div>
-            <div class="menu-entry" id="m-about"><span>Notepad-- 정보</span></div>
+            <div class="menu-entry" id="m-about"><span>TL Pad 정보</span></div>
           </div>
         </div>
       </nav>
@@ -58,17 +60,41 @@
       <!-- 2. 상단 탭 바 & 빠른 액션 툴바 -->
       <header id="top-bar">
         <div id="tab-strip" class="tab-strip">
-          <button id="btn-new-tab" class="icon-btn" title="새 탭 (Ctrl+T)">+</button>
+          <button id="btn-new-tab" class="icon-btn" type="button" title="새 탭 (Ctrl+T)">+</button>
         </div>
 
         <div id="toolbar-actions">
-          <button id="btn-open-file" class="action-btn" title="파일 열기 (Ctrl+O)">열기</button>
-          <button id="btn-save-file" class="action-btn" title="저장 (Ctrl+S)">저장</button>
+          <button id="btn-open-file" class="action-btn" type="button" title="파일 열기 (Ctrl+O)">열기</button>
+          <button id="btn-save-file" class="action-btn" type="button" title="저장 (Ctrl+S)">저장</button>
           <div class="divider"></div>
-          <button id="btn-toggle-md" class="action-btn" title="마크다운 미리보기 분할 (Ctrl+P)">MD 뷰어</button>
-          <button id="btn-toggle-wrap" class="action-btn active" title="자동 줄 바꿈 토글">줄바꿈</button>
+          <button id="btn-toggle-md" class="action-btn" type="button" title="마크다운 미리보기 분할 (Ctrl+P)">MD 뷰어</button>
+          <button id="btn-toggle-wrap" class="action-btn active" type="button" title="자동 줄 바꿈 토글">줄바꿈</button>
+          <button id="btn-capture" class="action-btn" type="button" title="현재 화면 캡처 (Ctrl+Shift+C)">캡처</button>
+          <div class="divider"></div>
+          <button
+            id="btn-toggle-theme"
+            class="action-btn theme-toggle-btn"
+            type="button"
+            title="라이트/다크 모드 전환 (Ctrl+Shift+D)"
+            aria-label="라이트/다크 모드 전환"
+          >
+            <svg id="theme-icon-moon" class="theme-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
+            <svg id="theme-icon-sun" class="theme-icon hidden" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+            </svg>
+            <span id="theme-toggle-label">다크</span>
+          </button>
         </div>
       </header>
+
+      <!-- 2-1. 비정상 종료 세션 자동 복구 안내 배너 -->
+      <div id="recovery-banner" class="recovery-banner hidden" role="status">
+        <span id="recovery-banner-text" class="recovery-banner-text"></span>
+        <button id="recovery-banner-close" class="recovery-banner-btn" type="button">확인</button>
+      </div>
 
       <!-- 3. 중앙 작업 공간 -->
       <main id="workspace">
@@ -78,18 +104,18 @@
             <div class="search-row">
               <input type="text" id="find-input" placeholder="찾을 내용..." />
               <span id="find-count" class="find-count">0/0</span>
-              <button id="btn-find-prev" class="sp-btn" title="이전 (Shift+Enter)">▲</button>
-              <button id="btn-find-next" class="sp-btn" title="다음 (Enter)">▼</button>
+              <button id="btn-find-prev" class="sp-btn" type="button" title="이전 (Shift+Enter)">▲</button>
+              <button id="btn-find-next" class="sp-btn" type="button" title="다음 (Enter)">▼</button>
               <div class="sp-divider"></div>
-              <button id="btn-case-match" class="sp-toggle" title="대소문자 구분">Aa</button>
-              <button id="btn-word-match" class="sp-toggle" title="단어 단위">W</button>
-              <button id="btn-regex-match" class="sp-toggle" title="정규식">.*</button>
-              <button id="btn-search-close" class="sp-btn close-btn" title="닫기 (Esc)">✕</button>
+              <button id="btn-case-match" class="sp-toggle" type="button" title="대소문자 구분">Aa</button>
+              <button id="btn-word-match" class="sp-toggle" type="button" title="단어 단위">W</button>
+              <button id="btn-regex-match" class="sp-toggle" type="button" title="정규식">.*</button>
+              <button id="btn-search-close" class="sp-btn close-btn" type="button" title="닫기 (Esc)">✕</button>
             </div>
             <div id="replace-row" class="search-row hidden">
               <input type="text" id="replace-input" placeholder="바꿀 내용..." />
-              <button id="btn-replace-one" class="sp-btn txt-btn">바꾸기</button>
-              <button id="btn-replace-all" class="sp-btn txt-btn">모두 바꾸기</button>
+              <button id="btn-replace-one" class="sp-btn txt-btn" type="button">바꾸기</button>
+              <button id="btn-replace-all" class="sp-btn txt-btn" type="button">모두 바꾸기</button>
             </div>
           </div>
         </div>
@@ -100,6 +126,7 @@
       <!-- 4. 하단 상태바 -->
       <footer id="status-bar">
         <div class="status-left">
+          <span id="status-message" class="status-message hidden"></span>
           <span id="status-pos">줄 1, 열 1</span>
           <span class="status-sep">|</span>
           <span id="status-length">0자 (0줄)</span>
@@ -108,19 +135,55 @@
           <span id="status-mode">Plain Text</span>
           <span class="status-sep">|</span>
           <span id="status-encoding">UTF-8</span>
+          <span class="status-sep">|</span>
+          <button id="status-brand" class="status-brand" type="button" title="TL Pad 정보 보기">TL Pad v2.0.0 — by ToolLab (toollab.org)</button>
         </div>
       </footer>
     </div>
-    <script type="module" src="/src/main.ts"></script>
-	  <!-- 무소음 다크 알림 모달 -->
-      <div id="custom-modal" class="custom-modal hidden">
-        <div class="modal-box">
-          <div id="modal-title" class="modal-title"></div>
-          <div id="modal-body" class="modal-body"></div>
-          <button id="modal-close-btn" class="modal-btn">확인</button>
+
+    <!-- 무소음 알림 모달 -->
+    <div id="custom-modal" class="custom-modal hidden">
+      <div class="modal-box">
+        <div id="modal-title" class="modal-title"></div>
+        <div id="modal-body" class="modal-body"></div>
+        <div id="modal-about-links" class="about-links-card hidden">
+          <div class="about-links-header">업데이트 소식 및 공식 채널</div>
+          <a
+            href="https://toollab.org/ko"
+            class="about-link-row"
+            data-external-url="https://toollab.org/ko"
+          >
+            <span class="about-link-title">업데이트 소식 · 툴랩 한글 홈페이지</span>
+            <span class="about-link-desc">새 버전 확인 및 웹 툴 둘러보기 ↗</span>
+          </a>
+          <a
+            href="https://cafe.naver.com/f-e/cafes/31814740"
+            class="about-link-row"
+            data-external-url="https://cafe.naver.com/f-e/cafes/31814740"
+          >
+            <span class="about-link-title">공식 커뮤니티 · 로드빌더 툴랩 카페</span>
+            <span class="about-link-desc">업데이트 안내 및 기능 제안 ↗</span>
+          </a>
+        </div>
+        <div class="modal-actions">
+          <button id="modal-close-btn" class="modal-btn" type="button">확인</button>
         </div>
       </div>
     </div>
-    <script type="module" src="/src/main.ts"></script>	
+
+    <!-- 미저장 변경 사항 확인 모달 -->
+    <div id="confirm-modal" class="custom-modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+      <div class="modal-box confirm-modal-box">
+        <div id="confirm-modal-title" class="modal-title"></div>
+        <div id="confirm-modal-body" class="modal-body"></div>
+        <div class="modal-actions confirm-modal-actions">
+          <button id="confirm-primary-btn" class="modal-btn modal-btn-primary" type="button">저장</button>
+          <button id="confirm-secondary-btn" class="modal-btn modal-btn-secondary" type="button">저장 안 함</button>
+          <button id="confirm-cancel-btn" class="modal-btn modal-btn-cancel" type="button">취소</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
